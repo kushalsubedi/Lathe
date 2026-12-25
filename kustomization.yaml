@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: lathe
+resources: [lathe.yaml]
+# The app is plain files, so there is no image to build. Edit a file, apply again, and the pod restarts with it.
+configMapGenerator:
+  - name: lathe-code
+    files: [app/server.py, app/index.html, app/style.css, app/app.js, app/ui.js, app/ring.js, app/add.js, app/library.py, app/discover.py, app/foryou.js, app/wrapped.js, app/sw.js, app/manifest.webmanifest]
+  - name: lathe-assets
+    files: [app/anek.woff2, app/icon-192.png, app/icon-512.png]

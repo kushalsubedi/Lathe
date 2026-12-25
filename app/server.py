@@ -27,7 +27,7 @@ STATIC = {
 # The only Navidrome calls the browser may make. None can change or delete files.
 ALLOWED = {"ping", "search3", "getAlbumList2", "getAlbum", "getArtists", "getArtist", "getPlaylists",
            "getPlaylist", "getStarred2", "getLyricsBySongId", "getCoverArt", "stream", "star",
-           "unstar", "scrobble", "getScanStatus"}
+           "unstar", "scrobble", "getScanStatus", "getSimilarSongs"}
 
 _local = threading.local()
 

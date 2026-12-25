@@ -1,10 +1,12 @@
-import { $, h, icon, iconButton, toast, get, post, nd, tidy, time, plural, size, cover, loadCover, coverURL, streamURL, remote, huesOf, setHues, ApiError } from './ui.js';
+import { $, h, icon, iconButton, toast, get, post, nd, tidy, unique, time, plural, size, cover, loadCover, coverURL, streamURL, remote, huesOf, setHues, ApiError } from './ui.js';
 import { analyse, Ring } from './ring.js';
 import { addView, saveSong, setup, stopPreview } from './add.js';
 import { forYou, makeMixes, mosaic, youtubeView } from './foryou.js';
 import { openWrapped } from './wrapped.js';
 
-const audio = $('#audio'), view = $('#view');
+// Two players take turns: while one plays, the other loads the next song, so albums run on without a gap.
+let audio = $('#audio'), spare = audio.cloneNode();
+const view = $('#view');
 const store = { get(k, d) { try { return JSON.parse(localStorage.getItem('lathe.' + k)) ?? d; } catch { return d; } }, set(k, v) { try { localStorage.setItem('lathe.' + k, JSON.stringify(v)); } catch { /* storage is full or off */ } } };
 const S = { user: '', me: {}, queue: [], at: -1, shuffle: store.get('shuffle', false), repeat: store.get('repeat', 'off'), songs: null, tab: 'foryou', panel: 'ring', lyrics: null, resume: 0 };
 const now = () => S.queue[S.at];
@@ -43,7 +45,25 @@ addEventListener('online', () => flush());
 document.addEventListener('visibilitychange', () => { if (document.hidden && play?.counted) { hear(); keep(); } flush(document.hidden); saveQueue(); });
 
 /* ---------- playback ---------- */
-function saveQueue() { if (S.at < 0) return; const from = Math.max(0, S.at - 100); store.set('queue', { user: S.user, songs: S.queue.slice(from, from + 400), at: S.at - from, t: S.resume || audio.currentTime || 0 }); }
+function saveQueue() { if (S.at < 0) return; const from = Math.max(0, S.at - 100), t = S.resume || audio.currentTime || 0; store.set('queue', { user: S.user, songs: S.queue.slice(from, from + 400), at: S.at - from, t }); preloadNext(); }
+// Keeps the song playing and fills Up next with songs like it.
+async function radio(s) {
+  if (!s) return; P.rad.disabled = true;
+  try {
+    let like = [];
+    if (!remote(s)) try { like = ((await nd('getSimilarSongs', { id: s.id, count: 50 })).similarSongs?.song || []).map(tidy); } catch { /* falls back below */ }
+    // Navidrome only suggests songs when it has Last.fm, so otherwise use the same artist or a shared genre.
+    if (like.length < 20) {
+      const seen = new Set([s.id, ...like.map(x => x.id)]), g = new Set(s.genres.map(x => x.toLowerCase()));
+      like.push(...mix((await allSongs()).filter(x => !seen.has(x.id) && ((s.artist && x.artist === s.artist) || x.genres.some(y => g.has(y.toLowerCase()))))));
+    }
+    like = like.filter(x => x.id !== s.id).slice(0, 50);
+    if (!like.length) return toast(`Nothing in your library sounds like ${s.title} yet.`);
+    if (s !== now()) return;
+    S.queue = [...S.queue.slice(0, S.at + 1), ...like]; saveQueue(); if (S.panel === 'queue') panel();
+    toast(`Up next: ${plural(like.length, 'song')} like ${s.title}.`);
+  } catch (e) { toast(e.message); } finally { P.rad.disabled = false; }
+}
 const mix = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 export function playList(songs, i = 0, shuffled = S.shuffle) {
   if (!songs.length) return;
@@ -52,10 +72,28 @@ export function playList(songs, i = 0, shuffled = S.shuffle) {
 }
 function start(i, autoplay = true, t = 0) {
   endPlay(); S.at = i; const s = now(); S.resume = t;
-  audio.src = streamURL(s);
-  if (t) audio.addEventListener('loadedmetadata', () => { audio.currentTime = t; S.resume = 0; lastPos = t; }, { once: true });
-  if (autoplay) { audio.play().catch(e => { if (e.name === 'NotAllowedError') toast('Press play to start.'); }); beginPlay(s); if (!remote(s)) nd('scrobble', { id: s.id, submission: false }).catch(() => {}); }
+  // Phones often don't load the waiting player at all, and starting it then can stall, so swap only when it's ready.
+  if (autoplay && !t && spare.dataset.id === s.id && spare.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+    const was = audio; audio = spare; spare = was; audio.volume = was.volume; was.pause();
+    // A phone in the background may refuse to start the other player; then load the song in this one as before.
+    audio.play().catch(() => {
+      if (audio.dataset.id !== s.id || now() !== s) return;
+      spare = audio; audio = was; unload(spare); audio.src = streamURL(s); audio.dataset.id = s.id;
+      audio.play().catch(e => { if (e.name === 'NotAllowedError') toast('Press play to start.'); }); preloadNext();
+    });
+  } else {
+    audio.src = streamURL(s); audio.dataset.id = s.id;
+    if (t) audio.addEventListener('loadedmetadata', () => { audio.currentTime = t; S.resume = 0; lastPos = t; }, { once: true });
+    if (autoplay) audio.play().catch(e => { if (e.name === 'NotAllowedError') toast('Press play to start.'); });
+  }
+  if (autoplay) { beginPlay(s); if (!remote(s)) nd('scrobble', { id: s.id, submission: false }).catch(() => {}); }
   showSong(s); saveQueue();
+}
+function unload(a) { a.pause(); a.removeAttribute('src'); delete a.dataset.id; a.load(); }
+function preloadNext() {
+  const n = S.repeat === 'one' ? null : S.queue[S.at + 1] || (S.repeat === 'all' ? S.queue[0] : null);
+  if (!n || n === now() || navigator.connection?.saveData) return spare.dataset.id && unload(spare);
+  if (spare.dataset.id !== n.id) { spare.dataset.id = n.id; spare.src = streamURL(n); }
 }
 function toggle() {
   if (S.at < 0) return;
@@ -74,15 +112,18 @@ function seek(t) { if (S.at < 0) return; const d = length(); audio.currentTime =
 const length = () => (isFinite(audio.duration) && audio.duration) || now()?.duration || 0;
 function addNext(s) { if (S.at < 0) return playList([s]); S.queue.splice(S.at + 1, 0, s); toast(`${s.title} plays next.`); if (S.panel === 'queue') panel(); saveQueue(); }
 
-audio.addEventListener('play', () => { stopPreview(); document.querySelector('.screen')?.replaceChildren(); });
-audio.addEventListener('timeupdate', () => { hear(); paint(); });
-audio.addEventListener('ended', () => { hear(); next(true); });
-for (const e of ['play', 'pause', 'loadedmetadata']) audio.addEventListener(e, () => {
-  if (e === 'play') { lastPos = audio.currentTime; lastWall = Date.now(); }
-  if (e === 'pause' && play?.counted) { keep(); flush(); }
-  paint(); ring.wake(); if (e === 'pause') saveQueue();
-});
-audio.addEventListener('error', () => { if (S.at >= 0) { toast(`Couldn't play ${now().title}. Check your connection, then press play.`); paint(); } });
+const live = f => e => { if (e.target === audio) f(e); };
+for (const a of [audio, spare]) {
+  a.addEventListener('play', live(() => { stopPreview(); document.querySelector('.screen')?.replaceChildren(); }));
+  a.addEventListener('timeupdate', live(() => { hear(); paint(); }));
+  a.addEventListener('ended', live(() => { hear(); next(true); }));
+  for (const e of ['play', 'pause', 'loadedmetadata']) a.addEventListener(e, live(() => {
+    if (e === 'play') { lastPos = audio.currentTime; lastWall = Date.now(); }
+    if (e === 'pause' && play?.counted) { keep(); flush(); }
+    paint(); ring.wake(); if (e === 'pause') saveQueue();
+  }));
+  a.addEventListener('error', live(() => { if (S.at >= 0) { toast(`Couldn't play ${now().title}. Check your connection, then press play.`); paint(); } }));
+}
 
 async function star(s) {
   s.starred = !s.starred;
@@ -101,24 +142,29 @@ function buildPlayer() {
   P.shuffle = iconButton('shuffle', 'Shuffle', () => {
     S.shuffle = !S.shuffle; store.set('shuffle', S.shuffle);
     if (S.shuffle && S.at >= 0) S.queue = [...S.queue.slice(0, S.at + 1), ...mix(S.queue.slice(S.at + 1))];
-    modes(); if (S.panel === 'queue') panel();
+    modes(); preloadNext(); if (S.panel === 'queue') panel();
   });
-  P.repeat = iconButton('repeat', 'Repeat', () => { S.repeat = { off: 'all', all: 'one', one: 'off' }[S.repeat]; store.set('repeat', S.repeat); modes(); });
+  P.repeat = iconButton('repeat', 'Repeat', () => { S.repeat = { off: 'all', all: 'one', one: 'off' }[S.repeat]; store.set('repeat', S.repeat); modes(); preloadNext(); });
   P.heart = iconButton('heartline', 'Favourite', () => now() && star(now()));
+  P.off = iconButton('download', 'Save offline', async () => {
+    const s = now(); if (!s) return; if (!('caches' in window)) return noCache();
+    P.off.disabled = true; try { if (kept()[s.id]) await dropOffline([s]); else await saveOffline([s]); } finally { P.off.disabled = false; drawOffline(); }
+  });
   P.save = h('button', { type: 'button', class: 'txt solid', hidden: true, onclick: () => saveSong(now(), P.save) });
   P.lyr = h('button', { type: 'button', class: 'txt', onclick: () => setPanel('lyrics') }, 'Lyrics');
   P.que = h('button', { type: 'button', class: 'txt', onclick: () => setPanel('queue') }, 'Up next');
-  P.vol = h('input', { type: 'range', min: 0, max: 100, value: store.get('vol', 100), 'aria-label': 'Volume', class: 'vol', oninput: () => { audio.volume = (P.vol.value / 100) ** 2; store.set('vol', +P.vol.value); } });
-  audio.volume = (P.vol.value / 100) ** 2;
+  P.rad = h('button', { type: 'button', class: 'txt', onclick: () => radio(now()) }, 'Radio');
+  P.vol = h('input', { type: 'range', min: 0, max: 100, value: store.get('vol', 100), 'aria-label': 'Volume', class: 'vol', oninput: () => { audio.volume = spare.volume = (P.vol.value / 100) ** 2; store.set('vol', +P.vol.value); } });
+  audio.volume = spare.volume = (P.vol.value / 100) ** 2;
   P.panel = h('div', { class: 'panel', hidden: true });
   P.disc = h('div', { class: 'disc' }, P.art, P.canvas);
   $('#player').append(
     h('div', { class: 'top' }, iconButton('down', 'Close player', () => history.back(), 'closer'), P.vol),
     h('div', { class: 'stage' }, P.disc, P.panel),
-    h('div', { class: 'info' }, h('div', { class: 'names' }, P.title, P.by), P.save, P.heart),
+    h('div', { class: 'info' }, h('div', { class: 'names' }, P.title, P.by), P.save, P.off, P.heart),
     h('div', { class: 'clock' }, P.t, P.range, P.d),
     h('div', { class: 'controls' }, P.shuffle, iconButton('prev', 'Previous', prev), P.play, iconButton('next', 'Next', () => next()), P.repeat),
-    h('div', { class: 'extras' }, P.lyr, P.que));
+    h('div', { class: 'extras' }, P.lyr, P.que, P.rad));
 }
 let preview = null;
 buildPlayer();
@@ -127,12 +173,16 @@ function modes() {
   P.shuffle.setAttribute('aria-pressed', S.shuffle); P.repeat.setAttribute('aria-pressed', S.repeat !== 'off');
   P.repeat.classList.toggle('one', S.repeat === 'one'); P.repeat.title = { off: 'Repeat is off', all: 'Repeating the queue', one: 'Repeating this song' }[S.repeat]; P.repeat.setAttribute('aria-label', P.repeat.title);
 }
+function drawOffline() {
+  const s = now(), on = !!s && !!kept()[s.id], label = on ? 'Saved offline. Remove from this device' : 'Save offline';
+  P.off.hidden = !!s && remote(s); P.off.setAttribute('aria-pressed', on); P.off.setAttribute('aria-label', label); P.off.title = label;
+}
 function drawHeart() { const on = now()?.starred; P.heart.replaceChildren(icon(on ? 'heart' : 'heartline')); P.heart.setAttribute('aria-pressed', !!on); P.heart.hidden = !!now() && remote(now()); }
 
 let job;
 async function showSong(s) {
   document.body.classList.add('has-song'); $('#mini').hidden = false; document.title = `${s.title} · Lathe`;
-  P.title.textContent = s.title; P.title.classList.toggle('long', s.title.length > 26); P.by.textContent = s.artist || 'Unknown artist'; drawHeart();
+  P.title.textContent = s.title; P.title.classList.toggle('long', s.title.length > 26); P.by.textContent = s.artist || 'Unknown artist'; drawHeart(); drawOffline();
   P.save.hidden = !remote(s) || !s.canSave || !S.me.canAdd; P.save.disabled = false; P.save.textContent = 'Download'; delete P.save.dataset.job;
   const mini = $('#mini'), btn = h('button', { type: 'button', class: 'ib', id: 'miniplay', onclick: toggle });
   mini.replaceChildren(h('button', { type: 'button', class: 'main', 'aria-label': `Open player: ${s.title}`, onclick: openPlayer }, cover(s), h('span', { class: 'names' }, h('b', {}, s.title), h('span', {}, s.artist || 'Unknown artist'))), btn);
@@ -206,11 +256,46 @@ function songList(songs) {
 async function allSongs() {
   if (S.songs) return S.songs; const out = [];
   for (let o = 0; o < 20000; o += 500) { const r = (await nd('search3', { query: '', songCount: 500, songOffset: o, albumCount: 0, artistCount: 0 })).searchResult3?.song || []; out.push(...r.map(tidy)); if (r.length < 500) break; }
-  return S.songs = out;
+  return S.songs = unique(out);
 }
-const actions = songs => songs.length > 0 && h('div', { class: 'actions' }, h('button', { type: 'button', class: 'big', onclick: () => playList(songs, 0, false) }, 'Play'), h('button', { type: 'button', class: 'big quiet', onclick: () => playList(songs, Math.floor(Math.random() * songs.length), true) }, 'Shuffle'));
+const actions = (songs, download) => songs.length > 0 && h('div', { class: 'actions' }, h('button', { type: 'button', class: 'big', onclick: () => playList(songs, 0, false) }, 'Play'), h('button', { type: 'button', class: 'big quiet', onclick: () => playList(songs, Math.floor(Math.random() * songs.length), true) }, 'Shuffle'), download && downloadButton(songs));
 const grid = items => h('div', { class: 'grid' }, items.map(x => h('button', { type: 'button', class: 'tile', onclick: x.open }, cover(x, 400), h('b', {}, x.title), h('span', {}, x.sub))));
-const head = (title, sub, songs) => h('div', { class: 'head' }, iconButton('back', 'Back', () => history.back()), h('div', {}, h('h1', {}, title), sub && h('p', {}, sub)), actions(songs));
+const head = (title, sub, songs) => h('div', { class: 'head' }, iconButton('back', 'Back', () => history.back()), h('div', {}, h('h1', {}, title), sub && h('p', {}, sub)), actions(songs, true));
+
+/* ---------- downloads: songs kept on this device for when there's no connection ---------- */
+const kept = () => store.get('downloads', {});
+const noCache = () => toast('Downloads need Lathe opened at its https:// address. Open that, then download.'); // browsers keep them only for https pages
+async function saveOffline(songs, step = () => {}) {
+  const c = await caches.open('lathe-songs'); navigator.storage?.persist?.().catch(() => {}); let n = 0, failed = 0;
+  for (const s of songs) {
+    step(++n); if (kept()[s.id]) continue;
+    try {
+      const r = await fetch(streamURL(s)); if (!r.ok) throw new Error();
+      await c.put('/offline/' + s.id, r);
+      for (const z of [160, 600]) if (s.cover) { const i = await fetch(coverURL(s.cover, z)).catch(() => null); if (i?.ok) await c.put(coverURL(s.cover, z), i); }
+      store.set('downloads', { ...kept(), [s.id]: s });
+    } catch (e) {
+      if (e.name === 'QuotaExceededError') { toast('This device has no room for more downloads.'); return false; }
+      failed++;
+    }
+  }
+  toast(failed ? `Downloaded ${plural(songs.length - failed, 'song')}. ${plural(failed, 'song')} couldn't be downloaded; try again later.` : songs.length === 1 ? `${songs[0].title} plays without a connection now.` : `Downloaded ${plural(songs.length, 'song')}. They play without a connection.`);
+  return true;
+}
+// ponytail: removing drops these songs even when another downloaded list has them too
+async function dropOffline(songs) {
+  const c = await caches.open('lathe-songs');
+  for (const s of songs) { await c.delete('/offline/' + s.id); await Promise.all([160, 600].map(z => s.cover && c.delete(coverURL(s.cover, z)))); const k = kept(); delete k[s.id]; store.set('downloads', k); }
+  toast(songs.length === 1 ? `Removed ${songs[0].title} from this device.` : `Removed ${plural(songs.length, 'song')} from this device.`);
+}
+function downloadButton(songs) {
+  const mine = songs.filter(s => !remote(s)); if (!mine.length) return null;
+  if (!('caches' in window)) return h('button', { type: 'button', class: 'big quiet', onclick: noCache }, 'Download');
+  const b = h('button', { type: 'button', class: 'big quiet' }), all = () => { const k = kept(); return mine.every(s => k[s.id]); };
+  const label = () => { b.textContent = all() ? 'Remove download' : 'Download'; b.disabled = false; drawOffline(); };
+  b.onclick = async () => { b.disabled = true; if (all()) await dropOffline(mine); else await saveOffline(mine, n => { b.textContent = `Downloading ${n} of ${mine.length}`; }); label(); };
+  label(); return b;
+}
 
 function totals(songs, searching) {
   if (searching) return `${plural(songs.length, 'song')} found`;
@@ -221,7 +306,9 @@ function totals(songs, searching) {
 const VIEWS = {
   async foryou() {
     S.me = await get('/api/me'); const songs = await allSongs();
-    return forYou({ songs, me: S.me, go, playList, refresh: () => S.tab === 'foryou' && shown === 'foryou' && redraw(), update: me => { S.me = me; redraw(); }, list: (some, all) => h('div', { class: 'rows' }, some.map(s => row(s, () => playList(all, all.indexOf(s), false)))) });
+    const page = await forYou({ songs, me: S.me, go, playList, refresh: () => S.tab === 'foryou' && shown === 'foryou' && redraw(), update: me => { S.me = me; redraw(); }, list: (some, all) => h('div', { class: 'rows' }, some.map(s => row(s, () => playList(all, all.indexOf(s), false)))) });
+    const s = now(); if (s && audio.paused) page.prepend(h('section', {}, h('h2', {}, 'Continue listening'), h('p', { class: 'note' }, `Paused at ${time(S.resume || audio.currentTime)} of ${time(length())}`), h('div', { class: 'rows' }, row(s, toggle))));
+    return page;
   },
   async mix(id) {
     const m = makeMixes(await allSongs(), await get('/api/taste')).find(x => x.id === id); if (!m) return h('div', { class: 'empty' }, h('p', {}, "This mix has changed. There's a new set on For you."), h('button', { type: 'button', class: 'big', onclick: () => go('foryou') }, 'Open For you'));
@@ -255,18 +342,22 @@ const VIEWS = {
     return a.length ? grid(a.map(x => ({ title: x.name, sub: plural(x.n, 'song'), cover: x.first.cover, artist: '', open: () => go('artist', x.name) }))) : h('p', { class: 'empty' }, 'None of your songs name an artist yet.');
   },
   async favourites() {
-    const s = ((await nd('getStarred2')).starred2?.song || []).map(tidy);
-    return s.length ? h('div', {}, actions(s), songList(s)) : h('p', { class: 'empty' }, 'Tap the heart on a song in the player and it shows up here.');
+    const s = unique(((await nd('getStarred2')).starred2?.song || []).map(tidy));
+    return s.length ? h('div', {}, actions(s, true), songList(s)) : h('p', { class: 'empty' }, 'Tap the heart on a song in the player and it shows up here.');
   },
   async playlists() {
     const p = (await nd('getPlaylists')).playlists?.playlist || [];
     return p.length ? grid(p.map(x => ({ title: x.name, artist: 'playlist', sub: plural(x.songCount, 'song'), cover: x.songCount ? x.coverArt : '', open: () => go('playlist', x.id) }))) : h('p', { class: 'empty' }, 'Playlists you make in Navidrome show up here.');
   },
-  async album(id) { const a = (await nd('getAlbum', { id })).album, s = (a.song || []).map(tidy); return h('div', {}, head(a.name, a.artist, s), songList(s)); },
+  downloads() {
+    const s = Object.values(kept());
+    return s.length ? h('div', {}, h('p', { class: 'count' }, totals(s)), actions(s), songList(s)) : h('p', { class: 'empty' }, 'Download an album, artist, playlist or mix to play it without a connection.');
+  },
+  async album(id) { const a = (await nd('getAlbum', { id })).album, s = unique((a.song || []).map(tidy)); return h('div', {}, head(a.name, a.artist, s), songList(s)); },
   async artist(name) { const s = (await allSongs()).filter(x => x.artist.toLowerCase() === name.toLowerCase()); return h('div', {}, head(name, plural(s.length, 'song'), s), songList(s)); },
   async playlist(id) { const p = (await nd('getPlaylist', { id })).playlist, s = (p.entry || []).map(tidy); return h('div', {}, head(p.name, plural(s.length, 'song'), s), songList(s)); },
 };
-const TABS = [['foryou', 'For you'], ['songs', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['favourites', 'Favourites'], ['playlists', 'Playlists']];
+const TABS = [['foryou', 'For you'], ['songs', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['favourites', 'Favourites'], ['playlists', 'Playlists'], ['downloads', 'Downloads']];
 let turn = 0, shown = '';
 async function show(name, arg) {
   const mine = ++turn; shown = name + (arg || ''); if (TABS.some(t => t[0] === name) || name === 'add') S.tab = name; if (name !== 'add') stopPreview();
@@ -309,12 +400,17 @@ $('#login').onsubmit = async e => {
   e.preventDefault(); const f = e.target, b = f.querySelector('button'); b.disabled = true; $('#login-error').textContent = '';
   try { S.user = (await post('/api/login', { user: f.user.value, password: f.password.value })).user; f.password.value = ''; enter(); } catch (x) { $('#login-error').textContent = x.message; } finally { b.disabled = false; }
 };
-function enter() {
-  $('#login').hidden = true; $('#app').hidden = false; S.songs = null; modes(); paint(); history.replaceState({ name: 'foryou' }, ''); show('foryou'); flush();
+function enter(offline) {
+  const first = offline ? 'downloads' : 'foryou'; store.set('user', S.user);
+  $('#login').hidden = true; $('#app').hidden = false; S.songs = null; modes(); paint(); history.replaceState({ name: first }, ''); show(first); flush();
   const q = store.get('queue'); if (S.at < 0 && q?.user === S.user && q.songs?.[q.at]) { S.queue = q.songs; start(q.at, false, q.t); }
 }
 (async () => {
   try { S.user = (await get('/api/me')).user; enter(); }
-  catch (e) { $('#login').hidden = false; if (e.status !== 401) $('#login-error').textContent = e.message; }
+  catch (e) {
+    // No connection: still play what's on this device.
+    if (e.status === 0 && store.get('user') && Object.keys(kept()).length) { S.user = store.get('user'); toast("Can't reach your server, so only downloads play."); return enter(true); }
+    $('#login').hidden = false; if (e.status !== 401) $('#login-error').textContent = e.message;
+  }
 })();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

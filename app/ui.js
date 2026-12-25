@@ -24,7 +24,7 @@ const LINES = {
   repeat: 'M4 12V9.500A3.5 3.5 0 0 1 7.5 6H20M17 3l3 3-3 3M20 12v2.500a3.5 3.5 0 0 1-3.5 3.500H4M7 21l-3-3 3-3',
   heartline: PATHS.heart, down: 'M5 9l7 7 7-7', close: 'M6 6l12 12M18 6L6 18', back: 'M15 5l-7 7 7 7',
   search: 'M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.500L20 20',
-  list: 'M4 7h11M4 12h11M4 17h7M19 11v8M19 11l-3 2', add: 'M12 5v14M5 12h14',
+  list: 'M4 7h11M4 12h11M4 17h7M19 11v8M19 11l-3 2', add: 'M12 5v14M5 12h14', download: 'M12 4v11M7 10.5l5 5 5-5M5 20h14',
 };
 export function icon(name) {
   const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'), p = document.createElementNS(ns, 'path');
@@ -75,6 +75,19 @@ export function tidy(s) {
   const album = /^\[?unknown album\]?$/i.test(s.album || '') ? '' : s.album || '';
   return { id: s.id, title: title.trim() || before, artist, album, albumId: s.albumId, artistId: s.artistId,
     cover: s.coverArt || '', duration: s.duration || 0, size: s.size || 0, genres: (s.genres || []).map(g => g.name).concat(s.genre || []), starred: !!s.starred, created: s.created || '', track: s.track || 0 };
+}
+
+// The same song saved twice (Song.mp3, Song (1).mp3, a copied folder) shows once. Copies are the same title and
+// artist within 2 seconds; the one kept is the hearted, then the biggest file, so plays and hearts stay on one copy.
+export function unique(songs) {
+  const best = (a, b) => (b.starred - a.starred) || (b.size - a.size) || a.created.localeCompare(b.created) || a.id.localeCompare(b.id);
+  const fold = x => x.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim(), groups = new Map(), keep = new Set();
+  for (const x of songs) { const k = `${fold(x.title)}|${fold(x.artist)}`; groups.set(k, [...(groups.get(k) || []), x]); }
+  for (const g of groups.values()) {
+    const left = [...g].sort(best);
+    while (left.length) { const top = left.shift(); keep.add(top); for (let i = left.length - 1; i >= 0; i--) if (Math.abs(left[i].duration - top.duration) <= 2) left.splice(i, 1); }
+  }
+  return songs.filter(x => keep.has(x));
 }
 
 export const time = s => { s = Math.max(0, Math.floor(s || 0)); const m = Math.floor(s / 60), x = String(s % 60).padStart(2, '0');

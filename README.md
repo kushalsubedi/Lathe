@@ -64,6 +64,14 @@ Jamendo: devportal.jamendo.com. YouTube: enable YouTube Data API v3 in Google Cl
 YouTube allows 100 searches a day by default, so results are reused for a day (until Lathe restarts).
 YouTube videos play only in YouTube's own player and aren't counted in Wrapped.
 
+## Radio and downloads
+
+Radio in the player fills Up next with songs like the one playing. It uses Navidrome's Last.fm suggestions when
+Navidrome has a Last.fm key, and otherwise picks songs by the same artist or in the same genre.
+
+Download on an album, artist, playlist, mix or Favourites keeps the songs on that device, as the original files.
+They play from the Downloads tab when the server can't be reached.
+
 ## What counts as a play
 
 30 seconds heard, or half of a shorter song. Skipping ahead doesn't count. Only plays made in Lathe are in Wrapped.
